@@ -86,6 +86,76 @@ OrlenPaczka::callPickup([$parcel->packCode], $address, readyDate: now(), pickupD
 Times returned by ORLEN Paczka are Polish local time even though they end with "Z"; the package parses them in
 Europe/Warsaw.
 
+## Status tracking
+
+ORLEN Paczka has no status webhook, so `orlen-paczka:track` polls `GiveMePackStatus` and dispatches
+`ShipmentStatusChanged` whenever the status code (`Trans`) of a parcel changes (the first check of a parcel dispatches
+too). The last seen status is kept in the cache (`ORLEN_PACZKA_TRACKING_CACHE_STORE`, `ORLEN_PACZKA_TRACKING_TTL`
+seconds, 30 days by default). An error for one parcel is reported and the others are still checked; the command then
+exits with a failure code.
+
+```bash
+php artisan orlen-paczka:track 2100123123123 2100123123124
+```
+
+Without arguments the command tracks the parcel codes returned by a resolver configured in
+`orlen-paczka.tracking.resolver` (an invokable class resolved from the container):
+
+```php
+// config/orlen-paczka.php: 'tracking' => ['resolver' => App\Shipping\UndeliveredOrlenParcels::class, ...],
+final class UndeliveredOrlenParcels
+{
+    public function __invoke(): iterable
+    {
+        return Order::query()->whereNotNull('orlen_pack_code')->whereNull('delivered_at')
+            ->where('shipped_at', '>=', now()->subDays(30))->pluck('orlen_pack_code');
+    }
+}
+
+// routes/console.php
+Schedule::command('orlen-paczka:track')->everyThirtyMinutes()->withoutOverlapping();
+
+// a listener
+Event::listen(function (Beziworld\OrlenPaczka\Events\ShipmentStatusChanged $event) {
+    if ($event->isDelivered()) {   // collected by the receiver
+        Order::where('orlen_pack_code', $event->trackingNumber)->update(['delivered_at' => $event->event->occurredAt]);
+    }
+});
+```
+
+## Testing your application
+
+`OrlenPaczka::fake()` answers SOAP calls with canned envelopes chosen by operation, so the real client and DataSet
+parsing run in your tests without network access. Assertions see only requests sent to ORLEN Paczka.
+
+```php
+use Beziworld\OrlenPaczka\Facades\OrlenPaczka;
+
+OrlenPaczka::fake();   // parcel 2100123123123 with a PDF label, status 1000 (collected), pickup ZO/123/2026
+OrlenPaczka::fake(['GiveMePackStatus' => '<GiveMePackStatusResult>...</GiveMePackStatusResult>']);   // override
+
+$this->post('/orders/1001/ship');
+
+OrlenPaczka::assertShipmentCreated(fn (string $soapBody) => str_contains($soapBody, 'ORDER-1001'));
+OrlenPaczka::assertLabelRequested('2100123123123');
+OrlenPaczka::assertPickupOrdered();
+OrlenPaczka::assertSentCount(3);
+OrlenPaczka::assertNothingSent();
+```
+
+## Reliability and diagnostics
+
+- **Retries:** connection errors, HTTP 429 and 5xx responses of read-only operations (statuses, history, duplicate
+  labels, points, pickup days) are retried with an exponential delay (`ORLEN_PACZKA_RETRY_ATTEMPTS=3`,
+  `ORLEN_PACZKA_RETRY_SLEEP=200` ms, `1` disables it). SOAP faults are answers, not transient failures, and are not
+  repeated. Registering and cancelling parcels, ordering pickups and generating protocols are never retried.
+- **Logging:** set `ORLEN_PACZKA_LOG_CHANNEL` to a log channel to record the method, URL, status and duration of every
+  request. SOAP bodies (which carry the partner key), headers and responses are never logged.
+- **Health check:** `php artisan orlen-paczka:ping` verifies the credentials with a read-only lookup of the courier
+  pickup days at the configured sender address.
+- **About:** `php artisan about` shows the environment, whether credentials are set, the tracking resolver and the log
+  channel.
+
 ## Errors
 
 The API reports errors through `<Err>` codes, thrown as `ApiException` with `errorCode()` (for example `205` unknown

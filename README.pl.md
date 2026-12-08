@@ -85,6 +85,65 @@ OrlenPaczka::callPickup([$parcel->packCode], $address, readyDate: now(), pickupD
 
 ORLEN Paczka zwraca czas lokalny (polski), mimo że kończy go literą „Z”; pakiet interpretuje go w strefie Europe/Warsaw.
 
+## Śledzenie statusów
+
+ORLEN Paczka nie wysyła webhooków ze statusami, więc `orlen-paczka:track` odpytuje `GiveMePackStatus` i wysyła event
+`ShipmentStatusChanged`, gdy kod statusu (`Trans`) paczki się zmieni (pierwsze sprawdzenie paczki też wysyła event).
+Ostatnio widziany status jest trzymany w cache (`ORLEN_PACZKA_TRACKING_CACHE_STORE`, `ORLEN_PACZKA_TRACKING_TTL`
+w sekundach, domyślnie 30 dni). Błąd jednej paczki jest raportowany, a pozostałe są sprawdzane dalej; komenda kończy
+się wtedy kodem błędu.
+
+```bash
+php artisan orlen-paczka:track 2100123123123 2100123123124
+```
+
+Bez argumentów komenda śledzi kody paczek zwrócone przez resolver ustawiony w `orlen-paczka.tracking.resolver` (klasa
+wywoływalna rozwiązywana z kontenera):
+
+```php
+// config/orlen-paczka.php: 'tracking' => ['resolver' => App\Shipping\UndeliveredOrlenParcels::class, ...],
+final class UndeliveredOrlenParcels
+{
+    public function __invoke(): iterable
+    {
+        return Order::query()->whereNotNull('orlen_pack_code')->whereNull('delivered_at')
+            ->where('shipped_at', '>=', now()->subDays(30))->pluck('orlen_pack_code');
+    }
+}
+
+// routes/console.php
+Schedule::command('orlen-paczka:track')->everyThirtyMinutes()->withoutOverlapping();
+```
+
+## Testy w aplikacji
+
+`OrlenPaczka::fake()` odpowiada na wywołania SOAP przygotowanymi kopertami dobranymi według operacji, więc w testach
+działa prawdziwy klient i parsowanie DataSetów, bez połączenia z siecią. Asercje widzą tylko zapytania do ORLEN Paczka.
+
+```php
+use Beziworld\OrlenPaczka\Facades\OrlenPaczka;
+
+OrlenPaczka::fake();   // paczka 2100123123123 z etykietą PDF, status 1000 (odebrana), kurier ZO/123/2026
+OrlenPaczka::fake(['GiveMePackStatus' => '<GiveMePackStatusResult>...</GiveMePackStatusResult>']);   // nadpisanie
+
+OrlenPaczka::assertShipmentCreated(fn (string $soapBody) => str_contains($soapBody, 'ORDER-1001'));
+OrlenPaczka::assertLabelRequested('2100123123123');
+OrlenPaczka::assertPickupOrdered();
+OrlenPaczka::assertNothingSent();
+```
+
+## Niezawodność i diagnostyka
+
+- **Ponawianie:** błędy połączenia, HTTP 429 i 5xx operacji tylko do odczytu (statusy, historia, duplikaty etykiet,
+  punkty, dni odbioru) są ponawiane z rosnącym opóźnieniem (`ORLEN_PACZKA_RETRY_ATTEMPTS=3`,
+  `ORLEN_PACZKA_RETRY_SLEEP=200` ms, `1` wyłącza). Błędy SOAP (Fault) są odpowiedzią usługi i nie są ponawiane.
+  Rejestracja i anulowanie paczek, zamawianie kuriera i generowanie protokołów nigdy nie są ponawiane.
+- **Logi:** `ORLEN_PACZKA_LOG_CHANNEL` wskazuje kanał logów, do którego trafia metoda, URL, status i czas każdego
+  zapytania. Treść SOAP (z kluczem partnera), nagłówki i odpowiedzi nigdy nie są logowane.
+- **Sprawdzenie połączenia:** `php artisan orlen-paczka:ping` weryfikuje dane dostępowe zapytaniem o dni odbioru
+  kuriera pod adresem nadawcy, tylko do odczytu.
+- **About:** `php artisan about` pokazuje środowisko, obecność danych dostępowych, resolver śledzenia i kanał logów.
+
 ## Błędy
 
 API zgłasza błędy kodami `<Err>`, rzucanymi jako `ApiException` z `errorCode()` (np. `205` nieznana paczka, `202` nie

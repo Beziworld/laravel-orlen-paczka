@@ -12,26 +12,43 @@ use Beziworld\OrlenPaczka\Data\Shipment;
 use Beziworld\OrlenPaczka\Data\TrackingEvent;
 use Beziworld\OrlenPaczka\Exceptions\ApiException;
 use Beziworld\OrlenPaczka\Exceptions\InvalidConfiguration;
+use Beziworld\OrlenPaczka\Support\HttpLogger;
 use Beziworld\OrlenPaczka\Support\Soap;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as HttpFactory;
+use Psr\Log\LoggerInterface;
 
 /**
  * ORLEN Paczka (formerly Paczka w RUCHu) API client.
  *
  * The service is an ASMX SOAP API returning .NET DataSets; requests are
  * sent as SOAP 1.1 with namespace-qualified elements and responses are
- * flattened into rows. Registration calls are never retried automatically.
+ * flattened into rows. Only the read-only operations listed in
+ * RETRYABLE_OPERATIONS are retried after transient failures; registering
+ * parcels, cancelling them, ordering pickups and generating protocols have no
+ * idempotency key and are sent exactly once.
  */
 final class OrlenPaczkaClient
 {
     public const int BATCH_LIMIT = 50;
 
+    /**
+     * Read-only operations that are safe to repeat after a connection error, HTTP 429 or a 5xx response.
+     */
+    public const array RETRYABLE_OPERATIONS = [
+        'LabelPrintDuplicateListTwo',
+        'GiveMePackStatus',
+        'GiveMePackStatusFullHistory',
+        'GiveMeAllLocationWithAllDataWithZipCode',
+        'GetAvailablePickups',
+    ];
+
     public function __construct(
         private readonly HttpFactory $http,
         private readonly OrlenPaczkaConfig $config,
+        private readonly ?LoggerInterface $logger = null,
     ) {}
 
     public function config(): OrlenPaczkaConfig
@@ -209,12 +226,21 @@ final class OrlenPaczkaClient
         $credentials = $authenticate ? ['PartnerID' => $this->config->partnerId, 'PartnerKey' => $this->config->partnerKey] : [];
         $envelope = Soap::envelope(OrlenPaczkaConfig::NAMESPACE, $operation, $credentials + $parameters, qualified: true);
 
+        $request = $this->http->createPendingRequest()
+            ->timeout($this->config->timeout)
+            ->withHeaders(['SOAPAction' => '"' . OrlenPaczkaConfig::NAMESPACE . '/' . $operation . '"'])
+            ->withBody($envelope, 'text/xml; charset=utf-8');
+
+        if ($this->logger !== null) {
+            $request->withMiddleware(HttpLogger::middleware($this->logger, 'ORLEN Paczka'));
+        }
+
+        if (in_array($operation, self::RETRYABLE_OPERATIONS, true)) {
+            $request = $this->config->retryPolicy()->apply($request);
+        }
+
         try {
-            $response = $this->http->createPendingRequest()
-                ->timeout($this->config->timeout)
-                ->withHeaders(['SOAPAction' => '"' . OrlenPaczkaConfig::NAMESPACE . '/' . $operation . '"'])
-                ->withBody($envelope, 'text/xml; charset=utf-8')
-                ->post($this->config->endpoint());
+            $response = $request->post($this->config->endpoint());
         } catch (ConnectionException $exception) {
             throw ApiException::transport($operation, $exception);
         }

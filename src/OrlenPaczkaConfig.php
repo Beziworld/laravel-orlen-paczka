@@ -6,6 +6,7 @@ namespace Beziworld\OrlenPaczka;
 
 use Beziworld\OrlenPaczka\Data\Contact;
 use Beziworld\OrlenPaczka\Exceptions\InvalidConfiguration;
+use Beziworld\OrlenPaczka\Support\RetryPolicy;
 
 /**
  * Validated, immutable view of the "orlen-paczka" configuration file.
@@ -22,6 +23,9 @@ final readonly class OrlenPaczkaConfig
         public int $timeout = 60,
         public string $labelFormat = 'PDF10',
         public ?Contact $sender = null,
+        public int $retryAttempts = 3,
+        public int $retrySleep = 200,
+        public ?string $logChannel = null,
     ) {}
 
     /**
@@ -53,6 +57,9 @@ final readonly class OrlenPaczkaConfig
                     companyName: $string($sender, 'company_name'),
                 )
                 : null,
+            retryAttempts: self::positiveInt(data_get($config, 'retry.attempts'), 3),
+            retrySleep: self::positiveInt(data_get($config, 'retry.sleep'), 200),
+            logChannel: is_string($channel = data_get($config, 'log.channel')) && trim($channel) !== '' ? trim($channel) : null,
         );
     }
 
@@ -61,5 +68,15 @@ final readonly class OrlenPaczkaConfig
         return $this->sandbox
             ? 'https://api-test.orlenpaczka.pl/WebServicePwR/WebServicePwR.asmx'
             : 'https://api.orlenpaczka.pl/WebServicePwRProd/WebServicePwR.asmx';
+    }
+
+    public function retryPolicy(): RetryPolicy
+    {
+        return new RetryPolicy($this->retryAttempts, $this->retrySleep);
+    }
+
+    private static function positiveInt(mixed $value, int $default): int
+    {
+        return is_numeric($value) && (int) $value >= 1 ? (int) $value : $default;
     }
 }
